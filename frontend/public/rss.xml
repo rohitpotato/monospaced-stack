@@ -5,15 +5,15 @@
     <link>https://rohitpotato.xyz</link>
     <atom:link href="https://rohitpotato.xyz/rss.xml" rel="self" type="application/rss+xml" />
     <language>en-US</language>
-    <lastBuildDate>Fri, 01 Jan 2027 21:37:23 GMT</lastBuildDate>
+    <lastBuildDate>Fri, 01 Jan 2027 22:00:50 GMT</lastBuildDate>
     
     <item>
       <title><![CDATA[Building a production-ready agent runtime in Go: Architecture]]></title>
-      <description><![CDATA[A Kubernetes triage agent on Slack: a Go loop on the Claude API, Postgres as the durable inbox, and a sandbox pod per session. How it recovers from crashes without running anything twice.]]></description>
+      <description><![CDATA[Running an AI agent loop in production with Go: Slack ingress, Postgres as a durable inbox, sandboxed tool calls on Kubernetes, and crash recovery.]]></description>
       <link>https://rohitpotato.xyz/thoughts/building-a-production-ready-agent-runtime-in-go-architecture</link>
       <guid>https://rohitpotato.xyz/thoughts/building-a-production-ready-agent-runtime-in-go-architecture</guid>
       <pubDate>Sat, 02 Jan 2027 00:00:00 GMT</pubDate>
-      <category><![CDATA[Infrastructure]]></category>
+      <category><![CDATA[Infrastructure]]></category><category><![CDATA[AI agents]]></category><category><![CDATA[agent loop]]></category><category><![CDATA[agent runtime]]></category><category><![CDATA[Go]]></category><category><![CDATA[Claude API]]></category><category><![CDATA[Kubernetes]]></category><category><![CDATA[sandboxing]]></category><category><![CDATA[prompt injection]]></category><category><![CDATA[Postgres]]></category><category><![CDATA[durable execution]]></category><category><![CDATA[transactional inbox]]></category><category><![CDATA[crash recovery]]></category><category><![CDATA[Slack bot]]></category><category><![CDATA[homelab]]></category>
     </item>
     
     <item>
