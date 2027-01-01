@@ -5,7 +5,7 @@
     <link>https://rohitpotato.xyz</link>
     <atom:link href="https://rohitpotato.xyz/rss.xml" rel="self" type="application/rss+xml" />
     <language>en-US</language>
-    <lastBuildDate>Fri, 01 Jan 2027 21:27:56 GMT</lastBuildDate>
+    <lastBuildDate>Fri, 01 Jan 2027 21:37:23 GMT</lastBuildDate>
     
     <item>
       <title><![CDATA[Building a production-ready agent runtime in Go: Architecture]]></title>

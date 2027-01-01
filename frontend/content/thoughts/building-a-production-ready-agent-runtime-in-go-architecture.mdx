@@ -9,13 +9,17 @@ image: "/images/thoughts/building-a-production-ready-agent-runtime-in-go-archite
 
 *Part 1 of a series on running an agent loop in production.*
 
-In my earlier post, I was running a Claude Code session directly inside a Kubernetes pod, and using Remote Control in Claude Code to access it from anywhere. While it was fun, there were some challenges:
+I built a small agent for my Kubernetes lab. You mention it in a Slack thread, it investigates with read-only kubectl inside a sandbox pod, and it answers in the same thread. The code is on GitHub at [rohitpotato/agent-loop](https://github.com/rohitpotato/agent-loop).
+
+In my [earlier post](/thoughts/running-ai-agents-in-kubernetes), I was running a Claude Code session directly inside a Kubernetes pod, and using Remote Control in Claude Code to access it from anywhere. While it was fun, there were some challenges:
 
 - Remote Control would turn off automatically, disconnecting the session.
 - One long context window was shared across all conversations. This happened because it was a single long-running session (pod).
 - No separation of concerns, that is, the model and its tool calls ran on the same pod. Running model-requested tool calls in the same environment is a security risk.
 
-An agent loop, at its core, is a loop with a backstop. The user input is sent to the model, which can either return tool call(s) or end the turn, in which case the loop terminates and the user receives the result.
+An agent loop, at its core, is a loop with a backstop. The user input is sent to the model, which can either return tool call(s) or end the turn. Tool results go back to the model, and the loop continues until the model gives a final answer, or the backstop (a step limit and a turn timeout) kicks in.
+
+Lots of articles claim to build an agent loop in under 100 lines. They're not wrong, the loop itself is the easy part. But running it reliably needs a runtime around it, and that requires consideration for system design, observability, durability, security and much more. This post walks through that runtime: how messages come in, how work survives a crash, how tool calls are sandboxed, and how sessions run side by side.
 
 ## Vocabulary
 
@@ -25,13 +29,26 @@ An agent loop, at its core, is a loop with a backstop. The user input is sent to
 
 ## Architecture
 
-Building an agent loop may seem straightforward, and lots of articles claim to build one in under 100 lines. They're not wrong, the loop itself is the easy part. But running it reliably needs a runtime around it, and that requires consideration for system design, observability, durability, security and much more. This post is about that runtime.
-
 ### Overview
 
 ![Architecture: Slack ingress, session manager, session actors and Postgres inside the trusted boundary; sandbox pods in the untrusted zone; model provider and Kubernetes API outside both](/images/thoughts/building-a-production-ready-agent-runtime-in-go-architecture/architecture.png)
 
 *The trusted side holds every credential. Sandbox pods only ever get a per-pod token and a read-only service account.*
+
+### One message, end to end
+
+Before going into each piece, here is what happens to a single message:
+
+1. A user mentions the bot in a Slack thread. The event arrives over the Socket Mode websocket.
+2. The ingress finds or creates the session for that thread, and stores the message as a pending turn, together with its first message, in one transaction.
+3. Only then is the event acked to Slack.
+4. The session manager wakes the session's actor, starting one if needed.
+5. The actor claims the turn and posts a placeholder reply in the thread.
+6. The actor calls the model with the full transcript of the thread.
+7. If the model asks for a tool, the command runs in the session's sandbox pod, the result is saved, and we go back to step 6.
+8. When the model gives a final answer, it replaces the placeholder, and the turn is marked done.
+
+The rest of the post zooms into these steps.
 
 ### Entrypoint
 
@@ -39,27 +56,19 @@ I use Slack as the entrypoint for user input. This is a plug-and-play layer whic
 
 One detail matters here. Slack expects every event to be acked, and retries delivery if it isn't. So the ingress stores the message first, and only then acks Slack. If storing fails, we don't ack, Slack redelivers, and since every turn is keyed on the Slack message `ts`, a duplicate delivery is simply dropped. The first one wins.
 
-### Orchestration layer
+### Storing the transcript
 
-#### Model provider (external)
-
-The input message is formatted for the client SDK. This is also the shape the messages are stored in, in the database. This makes sure that the message transcript per thread is easy to retrieve and replay to the model provider for any further calls. The model provider does not keep any previous context of the thread; it expects the entire transcript in each call.
+Messages are stored in exactly the shape the client SDK sends to the model. The model provider does not keep any previous context of the thread; it expects the entire transcript in each call. Keeping messages in that shape makes the transcript per thread easy to retrieve and replay for every call.
 
 ```json
 {"content":[{"text":"\u003c@U9D8TEUGY\u003e: Can you check why the frontend stack is not syncing?","type":"text"}],"role":"user"}
 ```
 
-This is also beneficial for running [evals](https://medium.com/@duckweave/12-eval-harness-patterns-that-catch-agent-lies-a5c052985791) on your harness, more on that in a later post.
+A turn and its first message are created in the same transaction, and after that a turn grows by one message per step (**one-to-many**). Having every step stored like this also comes in handy for evals, more on that in a later post.
 
-A turn and its first message are created in the database within the same transaction. The relationship between a turn and a message is **one-to-many**: a turn can create multiple messages.
+### Session manager and actors
 
-A turn is basically a single message's execution from start to finish: model → tool → model → tool → model …
-
-A model call is executed, which returns a JSON payload containing the result for the user input. The result can either be a **tool** call, or a final response, in which case it's posted back to the Slack thread.
-
-### Session manager
-
-The session manager's job is to handle a turn execution from start to finish. This involves managing an actor entity, which is responsible for handling messages for a session. An **actor** is a short-lived handler responsible for managing turn execution for a duration of time. For instance, if a Slack thread receives 3 messages in under 15 minutes (the idle TTL for the actor), the same actor is reused to execute the turns. After the idle TTL, the actor is retired and a new one can take its place.
+The session manager starts actors and wakes them up. An **actor** owns one session: it claims the session's turns and runs them, making model calls, getting a sandbox when the model needs a tool, and passing the results back to the model. An actor is short-lived. For instance, if a Slack thread receives 3 messages in under 15 minutes (the idle TTL for the actor), the same actor runs all three turns. After the idle TTL, the actor is retired, and a new one takes its place when the next message arrives.
 
 The manager keeps an in-memory map of `session_id → actor`. It's only a cache. If the process dies, the map is gone, and nothing is lost, because the work lives in Postgres as pending and running turns. How a turn actually resumes after a crash is covered in [Durability and crash recovery](#durability-and-crash-recovery).
 
@@ -67,9 +76,7 @@ One thing worth calling out: an in-memory map only guarantees one actor per sess
 
 The session manager also keeps the database and the cluster in sync. A sweep runs every 30s, and once on restart, and wakes up any session which still has open turns. That is how a turn interrupted by a crash gets picked up again. Leftover sandbox pods are handled separately, by a reaper which runs on startup.
 
-So what does an actor actually do? In short, an actor makes model calls, reserves a sandbox for tool execution (if any), and reports the results from the sandbox back to the model, for a full turn execution.
-
-The manager and actor use a channel-based approach. That is, an actor sleeps until a new message arrives. When it does, the actor starts draining messages from the transactional inbox and executes them one by one.
+The manager and actor use a channel-based approach. That is, an actor sleeps until it gets a nudge. When it does, it drains pending turns from the transactional inbox and runs them one by one. The channel only carries the wake-up, the work itself always comes from Postgres.
 
 ```go
 // wake nudges the session's actor, starting one if needed. The nudge never
@@ -109,30 +116,16 @@ A sandbox avoids this by decoupling execution from the runtime: it uses a constr
 
 A common fix is to use a Firecracker VM or gVisor (runsc), among many other options. **`runsc`** runs a user-space kernel (called the Sentry), which handles the application's syscalls itself and only makes a small, filtered set of calls to the host. This reduces the attack surface a lot, but it doesn't eliminate it. gVisor itself still runs on the host kernel, so a bug in gVisor, or in that smaller set of host syscalls, is still a way out. In my example, I went with gVisor (runsc), as Firecracker needs hardware virtualisation, which my rented servers do not support.
 
-#### Database schema
-
-```sql
--- Sandbox pods. Many per session over its life, at most one live.
-CREATE TABLE IF NOT EXISTS sandboxes (
-    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    session_id  uuid NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    pod_name    text NOT NULL,
-    pod_uid     text NOT NULL,
-    pod_ip      text NOT NULL,
-    state       text NOT NULL,               -- ready | released | lost
-    created_at  timestamptz NOT NULL DEFAULT now(),
-    released_at timestamptz
-);
-CREATE UNIQUE INDEX IF NOT EXISTS sandboxes_one_live ON sandboxes (session_id) WHERE state = 'ready';
-```
-
 #### Trust boundary
 
-So what can a sandbox actually do? The rule of thumb is: exactly what you want it to, nothing more, nothing less. For instance, if the sandbox debugs my Kubernetes cluster, it must have a service account to access the Kubernetes API. This means providing a scoped service account token to the sandbox, with explicit read permissions only (not write, never write unless needed!).
+So what can a sandbox actually do? The rule of thumb is: exactly what you want it to, nothing more, nothing less. Here is what that looks like in my setup:
 
-The idea applies to everything else: scoped, short-lived tokens, ideally rotated with a TTL, passed to the sandbox rather than long-lived tokens living in the sandbox itself.
+- **Kubernetes access.** The pod runs with a service account bound to a read-only role. kubectl works, but it can't change anything (not write, never write unless needed!). The mounted token is short-lived and rotated by Kubernetes, rather than a long-lived secret.
+- **Credentials.** The model API key and the Slack tokens never enter the sandbox. They stay with the runtime. The only secret the pod holds is its own per-pod token, handed over at bootstrap.
+- **Pod hardening.** Non-root user, read-only root filesystem, all Linux capabilities dropped, CPU and memory limits.
+- **Network.** A NetworkPolicy restricts egress, so a prompt injection can't simply send what it found to an attacker's server.
 
-Network access: add strict egress policies to the sandbox to allowlist trusted IPs and hosts. Keeping it open allows a prompt injection to send sensitive details to the attacker.
+Read-only doesn't mean harmless though. Anything the role can read, a prompt injection can read too, so keep the role to what the agent actually needs.
 
 #### Sandbox lifecycle
 
@@ -144,11 +137,9 @@ Network access: add strict egress policies to the sandbox to allowlist trusted I
 
 ### Actor to sandbox communication
 
-We established above that a session is handled by an actor. Before we move forward, it is important to establish that turns within a session are processed sequentially: a message arriving mid-turn gets a ⏳ reaction and waits. The reason is that we don't want parallel executions corrupting shared state, that is, each call shares the same `/workspace` directory, and turn N + 1 needs the results from turn N to proceed.
-
 #### Bootstrapping a sandbox
 
-The communication between the actor and the sandbox starts with acquiring the sandbox. An actor, upon a turn request, first checks if a sandbox exists. If not, it creates one, and Kubernetes assigns the pod a UID. The actor waits for the pod to become healthy and for the pod IP.
+The communication between the actor and the sandbox starts with acquiring the sandbox. On the first tool call, the actor creates the pod, and Kubernetes assigns it a UID. The actor waits for the pod to become healthy and for the pod IP.
 
 The actor then calls the pod's `/bootstrap` endpoint with a freshly generated random token and the UID it expects. The daemon checks that UID against its own, so the actor knows it's talking to the pod it created. The daemon then stores the token and refuses any later bootstrap. From then on, every `/exec` must carry that token.
 
@@ -201,8 +192,6 @@ cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKIL
 
 Every command gets its own process group, and on a timeout, or if the turn is interrupted, the whole group is killed, not just bash. This isn't airtight though. A child process that starts its own process group can survive it, so the real backstop is deleting the pod.
 
-Remember that this is a loop: the result of the tool call(s) flows back to the actor, which passes it on to the model, and the model decides whether to end the turn or make further tool call(s).
-
 ## Durability and crash recovery
 
 Saying "nothing is lost because it lives in Postgres" is easy. Persisting the records doesn't automatically mean you can safely resume from them, without running things twice. So let's walk through what actually happens when things break.
@@ -227,9 +216,28 @@ Now the failure scenarios:
 
 Transient API errors (rate limits, overloads, dropped connections) are retried with backoff. A turn that has been claimed 3 times fails, and says so in the thread, so one bad turn can't be retried forever.
 
+Sandboxes are tracked the same way. The `sandboxes` table records every pod a session has had, and the partial unique index makes sure a session never has more than one live sandbox:
+
+```sql
+-- Sandbox pods. Many per session over its life, at most one live.
+CREATE TABLE IF NOT EXISTS sandboxes (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    session_id  uuid NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    pod_name    text NOT NULL,
+    pod_uid     text NOT NULL,
+    pod_ip      text NOT NULL,
+    state       text NOT NULL,               -- ready | released | lost
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    released_at timestamptz
+);
+CREATE UNIQUE INDEX IF NOT EXISTS sandboxes_one_live ON sandboxes (session_id) WHERE state = 'ready';
+```
+
 ## The concurrency model
 
-In a production environment, our system needs to handle multiple sessions, and the concurrency model here is straightforward. Turns run in sequence, for the reasons described above, but multiple sessions can run in parallel, since each actor is a goroutine which retires when idle.
+Turns within a session are processed sequentially: a message arriving mid-turn gets a ⏳ reaction and waits. The reason is that we don't want parallel executions corrupting shared state, that is, each turn shares the same `/workspace` directory, and turn N + 1 needs the results from turn N to proceed.
+
+Sessions, on the other hand, run in parallel, since each actor is a goroutine which retires when idle. And within a single step, if the model asks for several tool calls at once, they run in parallel too.
 
 Guardrails to protect the cluster:
 
@@ -243,3 +251,9 @@ Guardrails to protect the cluster:
 - Evals and harness
 - Deployment strategies
 - Running multiple replicas (session leases)
+
+## Wrapping up
+
+The loop itself fits in a few dozen lines. Most of this post was about everything around it: storing work before acking it, fencing off a process that lost its turn, and keeping the commands the model runs far away from the credentials. None of it is exotic, it's Postgres, goroutines and a few Kubernetes primitives, but each piece exists because something breaks without it.
+
+The code is on GitHub at [rohitpotato/agent-loop](https://github.com/rohitpotato/agent-loop). In the next part, I'll go deeper into Postgres as a durable inbox: the schema, how turns are claimed, and how the transcript is stored.
